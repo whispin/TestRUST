@@ -23,7 +23,6 @@ maxminddb = "0.24"
 # IP address and CIDR handling
 ipnetwork = "0.20"
 
-# PostgreSQL async client
-tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
-deadpool-postgres = "0.14"
+# MySQL async client
+sqlx = { version = "0.9", default-features = false, features = ["mysql", "runtime-tokio", "tls-native-tls", "chrono"] }
 chrono = "0.4"

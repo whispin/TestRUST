@@ -1,7 +1,9 @@
-# 示例：带 PostgreSQL 同步的代理扫描 Workflow
+# 示例：带 MySQL 同步的代理扫描 Workflow
 # 将此文件重命名为 .yml 并配置 DATABASE_URL secret 后使用
+# 应用强制使用 TLS，并验证服务端证书和主机名。
+# DATABASE_URL 格式：mysql://mysql_user:{{PASSWORD}}@host:3306/dbname
 
-name: Proxy Scanner with PostgreSQL
+name: Proxy Scanner with MySQL
 
 on:
   workflow_dispatch:
@@ -11,7 +13,7 @@ on:
 jobs:
   scan-and-sync:
     runs-on: ubuntu-latest
-    name: 🔍 Scan Proxies and Sync to PostgreSQL
+    name: 🔍 Scan Proxies and Sync to MySQL
 
     steps:
     - name: 📂 Checkout Repository
@@ -40,11 +42,11 @@ jobs:
     - name: 🔨 Build Release
       run: cargo build --release
 
-    - name: 🚀 Run Proxy Scanner with PostgreSQL Sync
+    - name: 🚀 Run Proxy Scanner with MySQL Sync
       env:
         DATABASE_URL: ${{ secrets.DATABASE_URL }}
       run: |
-        echo "Starting proxy scanner with PostgreSQL integration..."
+        echo "Starting proxy scanner with MySQL integration..."
         ./target/release/cekproxy
 
     - name: 📊 Check Results

@@ -40,20 +40,24 @@ jobs:
     - name: 🧪 Give Execute Permission to Binary
       run: chmod +x ./target/release/cekproxy
 
-    - name: 🚀 Run Rust Binary with PostgreSQL Sync
+    - name: 🚀 Run Rust Binary with MySQL Sync
       env:
         DATABASE_URL: ${{ secrets.DATABASE_URL }}
       run: |
+        if [ -z "$DATABASE_URL" ]; then
+          echo "::error::DATABASE_URL is required for MySQL sync"
+          exit 1
+        fi
         echo "═══════════════════════════════════════"
         echo "Starting proxy scanner..."
-        echo "PostgreSQL Sync: $([ -n "$DATABASE_URL" ] && echo 'Enabled ✅' || echo 'Disabled ⚠️')"
+        echo "MySQL Sync: Enabled ✅"
         echo "═══════════════════════════════════════"
         ./target/release/cekproxy
         echo ""
         echo "═══════════════════════════════════════"
         echo "Scan completed. Check output above for:"
         echo "  ✅ Database ready for sync"
-        echo "  ✅ Successfully synced X proxies"
+        echo "  ✅ The scanner reports per-batch insert/update results above"
         echo "  ❌ Any error messages"
         echo "═══════════════════════════════════════"
 
@@ -77,14 +81,6 @@ jobs:
             cut -d',' -f3 Data/alive.txt | sort | uniq -c | sort -rn | head -5 || true
           fi
 
-          # Database sync status
-          if [ -n "${{ secrets.DATABASE_URL }}" ]; then
-            echo ""
-            echo "💾 Database: Synced ✅"
-          else
-            echo ""
-            echo "💾 Database: Not configured ⚠️"
-          fi
         else
           echo "⚠️ No alive.txt file generated"
           exit 1

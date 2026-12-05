@@ -1,5 +1,3 @@
-mod postgres_tls;
-
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
@@ -9,17 +7,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use deadpool_postgres::{Config, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use chrono::SubsecRound;
 use futures::StreamExt;
 use ipnetwork::IpNetwork;
 use maxminddb::{geoip2, Reader};
 use native_tls::TlsConnector as NativeTlsConnector; // Renamed to avoid conflict
-use postgres_tls::PostgresNativeTlsConnector;
 use serde_json::Value;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlSslMode};
+use sqlx::{Acquire, Row};
 use tokio::io::{AsyncReadExt, AsyncWriteExt}; // Untuk read_exact, write_all async
 use tokio::net::TcpStream; // TcpStream async dari Tokio
 use tokio_native_tls::TlsConnector as TokioTlsConnector; // Konektor TLS async
-use tokio_postgres::config::SslMode;
 
 const IP_RESOLVER: &str = "www.cloudflare.com";
 const PATH_RESOLVER: &str = "/cdn-cgi/trace";
@@ -34,16 +32,28 @@ const MAX_CONCURRENT: usize = 175;
 const TIMEOUT_SECONDS: u64 = 9;
 const EXPECTED_PROXIES_PRIMARY_KEY: [&str; 2] = ["ip", "port"];
 const EXPECTED_PROXIES_COLUMNS: [(&str, &str, bool); 9] = [
-    ("ip", "text", false),
-    ("port", "integer", false),
-    ("country_code", "text", true),
-    ("country_name", "text", true),
-    ("city_code", "text", true),
-    ("city_name", "text", true),
-    ("asn_number", "text", true),
-    ("org_name", "text", true),
-    ("updated_at", "timestamp with time zone", false),
+    ("ip", "varchar(45)", false),
+    ("port", "int", false),
+    ("country_code", "varchar(8)", true),
+    ("country_name", "varchar(100)", true),
+    ("city_code", "varchar(100)", true),
+    ("city_name", "varchar(100)", true),
+    ("asn_number", "varchar(32)", true),
+    ("org_name", "varchar(255)", true),
+    ("updated_at", "datetime(6)", false),
 ];
+const CREATE_PROXIES_TABLE_SQL: &str = "CREATE TABLE proxies (
+    ip VARCHAR(45) NOT NULL,
+    port INT NOT NULL,
+    country_code VARCHAR(8),
+    country_name VARCHAR(100),
+    city_code VARCHAR(100),
+    city_name VARCHAR(100),
+    asn_number VARCHAR(32),
+    org_name VARCHAR(255),
+    updated_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (ip, port)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 
 // Define a custom error type that implements Send + Sync
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -147,38 +157,38 @@ async fn main() -> Result<()> {
     let active_proxies = Arc::new(Mutex::new(Vec::new()));
     let proxy_data_batch = Arc::new(Mutex::new(Vec::<ProxyData>::new()));
     let batch_counter = Arc::new(Mutex::new(0usize));
-    // Batch size for incremental PostgreSQL writes
+    // Batch size for incremental MySQL writes
     // Note: Used as literal value (50) in line 832 condition check
 
-    // Initialize PostgreSQL connection pool (REQUIRED)
-    println!("🔌 Initializing PostgreSQL connection...");
-    let pg_pool = match create_pg_pool() {
+    // Initialize MySQL connection pool (REQUIRED)
+    println!("🔌 Initializing MySQL connection...");
+    let mysql_pool = match create_mysql_pool().await {
         Ok(pool) => pool,
         Err(e) => {
-            eprintln!("❌ Failed to create PostgreSQL connection pool: {}", e);
-            eprintln!("💡 Please configure DATABASE_URL and ensure database is accessible");
+            eprintln!("❌ Failed to create MySQL connection pool: {}", e);
+            eprintln!("💡 Please configure DATABASE_URL (mysql://mysql_user:{{PASSWORD}}@host:3306/dbname) and ensure database is accessible");
             std::process::exit(1);
         }
     };
 
-    if let Err(e) = ensure_proxies_table_schema(&pg_pool).await {
+    if let Err(e) = ensure_proxies_table_schema(&mysql_pool).await {
         eprintln!("❌ Failed to ensure proxies table schema: {}", e);
         std::process::exit(1);
     }
 
     // Test database connection (REQUIRED)
-    if let Err(e) = test_database_connection(&pg_pool).await {
+    if let Err(e) = test_database_connection(&mysql_pool).await {
         eprintln!("❌ Database connection test failed: {}", e);
-        eprintln!("💡 Please check: DATABASE_URL, network connectivity, and run schema.sql");
+        eprintln!("💡 Please check: DATABASE_URL, network connectivity, and database permissions");
         std::process::exit(1);
     }
     println!("✅ Database ready for sync");
 
-    // Generate batch timestamp for this run
-    let batch_time = chrono::Utc::now();
+    // Generate batch timestamp for this run (microsecond precision matches DATETIME(6))
+    let batch_time = chrono::Utc::now().naive_utc().trunc_subsecs(6);
 
     // Share pool across tasks
-    let pg_pool_shared = Arc::new(pg_pool);
+    let mysql_pool_shared = Arc::new(mysql_pool);
 
     // Process proxies concurrently
     let tasks = futures::stream::iter(
@@ -187,7 +197,7 @@ async fn main() -> Result<()> {
             let active_proxies = Arc::clone(&active_proxies);
             let proxy_data_batch = Arc::clone(&proxy_data_batch);
             let batch_counter = Arc::clone(&batch_counter);
-            let pg_pool_clone = Arc::clone(&pg_pool_shared);
+            let mysql_pool_clone = Arc::clone(&mysql_pool_shared);
             let country_reader = Arc::clone(&country_reader);
             let city_reader = city_reader.clone();
             let asn_reader = asn_reader.clone();
@@ -209,7 +219,7 @@ async fn main() -> Result<()> {
                     &active_proxies,
                     &proxy_data_batch,
                     &batch_counter,
-                    &pg_pool_clone,
+                    &mysql_pool_clone,
                     batch_time,
                     &country_reader,
                     city_reader.as_deref(),
@@ -227,8 +237,8 @@ async fn main() -> Result<()> {
     {
         let batch = proxy_data_batch.lock().unwrap();
         if !batch.is_empty() {
-            println!("📤 Writing final batch of {} proxies to PostgreSQL...", batch.len());
-            match batch_insert_proxies(&pg_pool_shared, &batch, batch_time).await {
+            println!("📤 Writing final batch of {} proxies to MySQL...", batch.len());
+            match batch_insert_proxies(&mysql_pool_shared, &batch, batch_time).await {
                 Ok(_) => println!("✅ Final batch written successfully"),
                 Err(e) => eprintln!("❌ Failed to write final batch: {}", e),
             }
@@ -236,7 +246,7 @@ async fn main() -> Result<()> {
     }
 
     // Clean up old records
-    match cleanup_old_proxies(&pg_pool_shared, batch_time).await {
+    match cleanup_old_proxies(&mysql_pool_shared, batch_time).await {
         Ok(_) => println!("✅ Database cleanup completed"),
         Err(e) => eprintln!("❌ Failed to cleanup old proxies: {}", e),
     }
@@ -332,51 +342,34 @@ fn is_ip_in_cidr_list(ip: IpAddr, cidrs: &[IpNetwork]) -> bool {
     cidrs.iter().any(|network| network.contains(ip))
 }
 
-// 初始化 PostgreSQL 连接池（必需）
-fn build_pg_tls_connector(database_url: &str) -> Result<PostgresNativeTlsConnector> {
-    let pg_config = database_url.parse::<tokio_postgres::Config>()?;
-    let mut builder = NativeTlsConnector::builder();
-
-    if matches!(pg_config.get_ssl_mode(), SslMode::Prefer | SslMode::Require) {
-        // 与 libpq / Aiven 文档中的 sslmode=require 语义保持一致：强制加密，但不验证服务端证书。
-        builder.danger_accept_invalid_certs(true);
-        builder.danger_accept_invalid_hostnames(true);
-    }
-
-    let native_connector = builder.build()?;
-    Ok(PostgresNativeTlsConnector::new(native_connector))
-}
-
-fn create_pg_pool() -> Result<Pool> {
+// 初始化 MySQL 连接池（必需）
+async fn create_mysql_pool() -> Result<MySqlPool> {
     let database_url = match env::var("DATABASE_URL") {
         Ok(url) => {
             if url.is_empty() {
-                return Err("DATABASE_URL is empty. PostgreSQL connection is required.".into());
+                return Err("DATABASE_URL is empty. MySQL connection is required.".into());
             }
-            println!("✅ DATABASE_URL configured: {}...", &url.chars().take(20).collect::<String>());
+            if !url.starts_with("mysql://") {
+                return Err("DATABASE_URL must use the mysql:// scheme. MySQL connection is required.".into());
+            }
+            println!("✅ DATABASE_URL configured");
             url
         }
         Err(_) => {
-            return Err("DATABASE_URL not set. PostgreSQL connection is required.".into());
+            return Err("DATABASE_URL not set. MySQL connection is required.".into());
         }
     };
 
-    let mut cfg = Config::new();
-    let tls_connector = build_pg_tls_connector(&database_url)?;
-    cfg.url = Some(database_url);
-    cfg.manager = Some(ManagerConfig {
-        recycling_method: RecyclingMethod::Fast,
-    });
+    let options = database_url
+        .parse::<MySqlConnectOptions>()?
+        .ssl_mode(MySqlSslMode::VerifyIdentity);
+    let pool = MySqlPoolOptions::new()
+        .connect_with(options)
+        .await
+        .map_err(|e| format!("Failed to create MySQL connection pool: {}", e))?;
 
-    match cfg.create_pool(Some(Runtime::Tokio1), tls_connector) {
-        Ok(pool) => {
-            println!("✅ PostgreSQL connection pool created successfully");
-            Ok(pool)
-        }
-        Err(e) => {
-            Err(format!("Failed to create PostgreSQL connection pool: {}", e).into())
-        }
-    }
+    println!("✅ MySQL connection pool created successfully");
+    Ok(pool)
 }
 
 fn is_expected_proxies_schema(
@@ -408,111 +401,82 @@ fn is_expected_proxies_schema(
     primary_key_matches && columns_match
 }
 
-async fn ensure_proxies_table_schema(pool: &Pool) -> Result<()> {
+fn validate_proxies_schema(
+    actual_columns: &[(String, String, bool)],
+    primary_key_columns: &[String],
+) -> Result<()> {
+    if is_expected_proxies_schema(actual_columns, primary_key_columns) {
+        Ok(())
+    } else {
+        Err("proxies table schema mismatch; refusing to drop existing data".into())
+    }
+}
+
+async fn ensure_proxies_table_schema(pool: &MySqlPool) -> Result<()> {
     println!("🧱 Ensuring proxies table schema...");
 
-    let mut client = pool.get().await?;
-    let table_exists = client
-        .query_one(
-            "SELECT EXISTS (
-                SELECT FROM information_schema.tables
-                WHERE table_name = 'proxies'
-            )",
-            &[],
+    let mut conn = pool.acquire().await?;
+    let table_count: u64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'proxies'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+
+    if table_count > 0 {
+        let mut actual_columns = Vec::new();
+        for row in sqlx::query(
+            "SELECT column_name, column_type, is_nullable
+             FROM information_schema.columns
+             WHERE table_schema = DATABASE() AND table_name = 'proxies'
+             ORDER BY ordinal_position",
         )
-        .await?;
-    let table_exists: bool = table_exists.get(0);
-
-    if table_exists {
-        let actual_columns = client
-            .query(
-                "SELECT column_name, data_type, is_nullable
-                 FROM information_schema.columns
-                 WHERE table_name = 'proxies'
-                 ORDER BY ordinal_position",
-                &[],
-            )
-            .await?
-            .into_iter()
-            .map(|row| {
-                let name: String = row.get(0);
-                let data_type: String = row.get(1);
-                let is_nullable: String = row.get(2);
-                (name, data_type, is_nullable == "YES")
-            })
-            .collect::<Vec<_>>();
-
-        let primary_key_columns = client
-            .query(
-                "SELECT kcu.column_name
-                 FROM information_schema.table_constraints tc
-                 JOIN information_schema.key_column_usage kcu
-                   ON tc.constraint_name = kcu.constraint_name
-                  AND tc.table_schema = kcu.table_schema
-                 WHERE tc.table_name = 'proxies'
-                   AND tc.constraint_type = 'PRIMARY KEY'
-                 ORDER BY kcu.ordinal_position",
-                &[],
-            )
-            .await?
-            .into_iter()
-            .map(|row| row.get::<_, String>(0))
-            .collect::<Vec<_>>();
-
-        if is_expected_proxies_schema(&actual_columns, &primary_key_columns) {
-            println!("✅ proxies table schema matches expected structure");
-            return Ok(());
+        .fetch_all(&mut *conn)
+        .await?
+        {
+            actual_columns.push((
+                row.try_get::<String, _>(0)?,
+                row.try_get::<String, _>(1)?,
+                row.try_get::<String, _>(2)? == "YES",
+            ));
         }
 
-        eprintln!("⚠️ proxies table schema mismatch detected; dropping and recreating table");
-        let transaction = client.transaction().await?;
-        transaction.execute("DROP TABLE IF EXISTS proxies", &[]).await?;
-        transaction
-            .batch_execute(
-                "CREATE TABLE proxies (
-                    ip TEXT NOT NULL,
-                    port INTEGER NOT NULL,
-                    country_code TEXT,
-                    country_name TEXT,
-                    city_code TEXT,
-                    city_name TEXT,
-                    asn_number TEXT,
-                    org_name TEXT,
-                    updated_at TIMESTAMPTZ NOT NULL,
-                    PRIMARY KEY (ip, port)
-                )",
-            )
-            .await?;
-        transaction.commit().await?;
-        println!("✅ proxies table recreated with expected schema");
+        let mut primary_key_columns = Vec::new();
+        for row in sqlx::query(
+            "SELECT kcu.column_name
+             FROM information_schema.table_constraints tc
+             JOIN information_schema.key_column_usage kcu
+               ON tc.constraint_name = kcu.constraint_name
+              AND tc.table_schema = kcu.table_schema
+              AND tc.table_name = kcu.table_name
+             WHERE tc.table_schema = DATABASE()
+               AND tc.table_name = 'proxies'
+               AND tc.constraint_type = 'PRIMARY KEY'
+             ORDER BY kcu.ordinal_position",
+        )
+        .fetch_all(&mut *conn)
+        .await?
+        {
+            primary_key_columns.push(row.try_get::<String, _>(0)?);
+        }
+
+        validate_proxies_schema(&actual_columns, &primary_key_columns)?;
+        println!("✅ proxies table schema matches expected structure");
         return Ok(());
     }
 
-    client
-        .batch_execute(
-            "CREATE TABLE proxies (
-                ip TEXT NOT NULL,
-                port INTEGER NOT NULL,
-                country_code TEXT,
-                country_name TEXT,
-                city_code TEXT,
-                city_name TEXT,
-                asn_number TEXT,
-                org_name TEXT,
-                updated_at TIMESTAMPTZ NOT NULL,
-                PRIMARY KEY (ip, port)
-            )",
-        )
+    sqlx::query(CREATE_PROXIES_TABLE_SQL)
+        .execute(&mut *conn)
         .await?;
     println!("✅ proxies table created with expected schema");
     Ok(())
 }
 
 // 测试数据库连接并验证表结构
-async fn test_database_connection(pool: &Pool) -> Result<()> {
+async fn test_database_connection(pool: &MySqlPool) -> Result<()> {
     println!("🔍 Testing database connection...");
 
-    let client = pool.get().await.map_err(|e| {
+    let mut conn = pool.acquire().await.map_err(|e| {
         eprintln!("❌ Failed to get database client: {}", e);
         e
     })?;
@@ -522,77 +486,76 @@ async fn test_database_connection(pool: &Pool) -> Result<()> {
     println!("✅ Table 'proxies' exists");
 
     // Get row count
-    let count_result = client.query("SELECT COUNT(*) FROM proxies", &[]).await?;
-    if let Some(row) = count_result.first() {
-        let count: i64 = row.get(0);
-        println!("📊 Current proxy count in database: {}", count);
-    }
+    let count: u64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies")
+        .fetch_one(&mut *conn)
+        .await?;
+    println!("📊 Current proxy count in database: {}", count);
 
     Ok(())
 }
 
-// 批量写入代理数据到 PostgreSQL
-async fn batch_insert_proxies(pool: &Pool, proxies: &[ProxyData], batch_time: chrono::DateTime<chrono::Utc>) -> Result<()> {
+// 批量写入代理数据到 MySQL
+async fn batch_insert_proxies(
+    pool: &MySqlPool,
+    proxies: &[ProxyData],
+    batch_time: chrono::NaiveDateTime,
+) -> Result<()> {
     if proxies.is_empty() {
         return Ok(());
     }
 
-    let mut client = pool.get().await?;
+    let mut conn = pool.acquire().await?;
 
     // 开始事务
-    let transaction = client.transaction().await?;
+    let mut transaction = conn.begin().await?;
 
     // 批量插入（使用 UPSERT 策略）
-    let stmt = transaction.prepare(
-        "INSERT INTO proxies (ip, port, country_code, country_name, city_code, city_name, asn_number, org_name, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (ip, port)
-         DO UPDATE SET
-            country_code = EXCLUDED.country_code,
-            country_name = EXCLUDED.country_name,
-            city_code = EXCLUDED.city_code,
-            city_name = EXCLUDED.city_name,
-            asn_number = EXCLUDED.asn_number,
-            org_name = EXCLUDED.org_name,
-            updated_at = EXCLUDED.updated_at"
-    ).await?;
-
     let mut inserted = 0;
     for proxy in proxies {
-        transaction.execute(
-            &stmt,
-            &[
-                &proxy.ip,
-                &(proxy.port as i32),
-                &proxy.country_code,
-                &proxy.country_name,
-                &proxy.city_code,
-                &proxy.city_name,
-                &proxy.asn_number,
-                &proxy.org_name,
-                &batch_time,
-            ],
-        ).await?;
+        sqlx::query(
+            "INSERT INTO proxies (ip, port, country_code, country_name, city_code, city_name, asn_number, org_name, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                country_code = VALUES(country_code),
+                country_name = VALUES(country_name),
+                city_code = VALUES(city_code),
+                city_name = VALUES(city_name),
+                asn_number = VALUES(asn_number),
+                org_name = VALUES(org_name),
+                updated_at = VALUES(updated_at)",
+        )
+        .bind(&proxy.ip)
+        .bind(proxy.port as i32)
+        .bind(&proxy.country_code)
+        .bind(&proxy.country_name)
+        .bind(&proxy.city_code)
+        .bind(&proxy.city_name)
+        .bind(&proxy.asn_number)
+        .bind(&proxy.org_name)
+        .bind(batch_time)
+        .execute(&mut *transaction)
+        .await?;
         inserted += 1;
     }
 
     // 提交事务
     transaction.commit().await?;
 
-    println!("✅ Inserted/Updated {} proxies to PostgreSQL", inserted);
+    println!("✅ Inserted/Updated {} proxies to MySQL", inserted);
     Ok(())
 }
 
 // 清理旧数据（保留本次更新的数据）
-async fn cleanup_old_proxies(pool: &Pool, batch_time: chrono::DateTime<chrono::Utc>) -> Result<()> {
-    let client = pool.get().await?;
+async fn cleanup_old_proxies(pool: &MySqlPool, batch_time: chrono::NaiveDateTime) -> Result<()> {
+    let mut conn = pool.acquire().await?;
 
-    let rows_deleted = client.execute(
-        "DELETE FROM proxies WHERE updated_at < $1",
-        &[&batch_time],
-    ).await?;
+    let rows_deleted = sqlx::query("DELETE FROM proxies WHERE updated_at < ?")
+        .bind(batch_time)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
 
-    println!("✅ Cleaned up {} old proxy records from PostgreSQL", rows_deleted);
+    println!("✅ Cleaned up {} old proxy records from MySQL", rows_deleted);
     Ok(())
 }
 
@@ -818,8 +781,8 @@ async fn process_proxy(
     active_proxies: &Arc<Mutex<Vec<String>>>,
     proxy_data_batch: &Arc<Mutex<Vec<ProxyData>>>,
     batch_counter: &Arc<Mutex<usize>>,
-    pg_pool: &Arc<Pool>,
-    batch_time: chrono::DateTime<chrono::Utc>,
+    mysql_pool: &Arc<MySqlPool>,
+    batch_time: chrono::NaiveDateTime,
     country_reader: &Reader<Vec<u8>>,
     city_reader: Option<&Reader<Vec<u8>>>,
     asn_reader: Option<&Reader<Vec<u8>>>,
@@ -902,7 +865,7 @@ async fn process_proxy(
                         active_proxies_locked.push(proxy_entry);
                     }
 
-                    // Add to batch for PostgreSQL
+                    // Add to batch for MySQL
                     let proxy_data = ProxyData {
                         ip: ip.to_string(),
                         port: port_num,
@@ -923,11 +886,11 @@ async fn process_proxy(
 
                         // Trigger batch write when reaching BATCH_SIZE (50)
                         if *counter >= 50 {
-                            println!("📤 Writing batch of {} proxies to PostgreSQL...", batch.len());
+                            println!("📤 Writing batch of {} proxies to MySQL...", batch.len());
 
                             // Clone data for async write
                             let batch_to_write = batch.clone();
-                            let pool_clone = Arc::clone(pg_pool);
+                            let pool_clone = Arc::clone(mysql_pool);
 
                             // Clear batch and reset counter
                             batch.clear();
@@ -936,7 +899,7 @@ async fn process_proxy(
                             // Spawn async task to write batch
                             tokio::spawn(async move {
                                 if let Err(e) = batch_insert_proxies(&pool_clone, &batch_to_write, batch_time).await {
-                                    eprintln!("❌ Failed to write batch to PostgreSQL: {}", e);
+                                    eprintln!("❌ Failed to write batch to MySQL: {}", e);
                                 } else {
                                     println!("✅ Batch write completed successfully");
                                 }
@@ -961,18 +924,20 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn pg_pool_can_get_client_with_tls_database_url() {
+    async fn mysql_pool_can_connect_with_database_url() {
         if env::var("DATABASE_URL").is_err() {
-            eprintln!("Skipping TLS database test because DATABASE_URL is not set.");
+            eprintln!("Skipping MySQL database test because DATABASE_URL is not set.");
             return;
         }
 
-        let pool = create_pg_pool().expect("expected PostgreSQL pool to be created");
-        let client_result = pool.get().await;
+        let pool = create_mysql_pool()
+            .await
+            .expect("expected MySQL pool to be created");
+        let client_result = pool.acquire().await;
 
         assert!(
             client_result.is_ok(),
-            "expected pool.get() to succeed for TLS-enabled PostgreSQL, got {:?}",
+            "expected pool.acquire() to succeed for MySQL, got {:?}",
             client_result.err()
         );
     }
@@ -980,8 +945,8 @@ mod tests {
     #[test]
     fn schema_mismatch_when_updated_at_or_primary_key_is_missing() {
         let actual_columns = vec![
-            ("ip".to_string(), "text".to_string(), false),
-            ("port".to_string(), "integer".to_string(), false),
+            ("ip".to_string(), "varchar".to_string(), false),
+            ("port".to_string(), "int".to_string(), false),
             ("country_code".to_string(), "text".to_string(), true),
             ("country_name".to_string(), "text".to_string(), true),
             ("city_code".to_string(), "text".to_string(), true),
@@ -995,6 +960,11 @@ mod tests {
         assert!(
             !is_expected_proxies_schema(&actual_columns, &primary_key_columns),
             "schema without updated_at should be treated as mismatched"
+        );
+
+        assert!(
+            validate_proxies_schema(&actual_columns, &primary_key_columns).is_err(),
+            "a schema mismatch must be rejected without dropping existing data"
         );
     }
 
@@ -1014,6 +984,39 @@ mod tests {
         assert!(
             is_expected_proxies_schema(&actual_columns, &primary_key_columns),
             "schema identical to expected structure should be accepted"
+        );
+    }
+
+    #[test]
+    fn schema_mismatch_when_varchar_length_or_datetime_precision_differs() {
+        let mut actual_columns = EXPECTED_PROXIES_COLUMNS
+            .iter()
+            .map(|(name, column_type, nullable)| {
+                (name.to_string(), column_type.to_string(), *nullable)
+            })
+            .collect::<Vec<_>>();
+        actual_columns[2].1 = "varchar(4)".to_string();
+
+        let primary_key_columns = EXPECTED_PROXIES_PRIMARY_KEY
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+
+        assert!(
+            !is_expected_proxies_schema(&actual_columns, &primary_key_columns),
+            "schema with a narrower varchar column should be rejected"
+        );
+
+        actual_columns = EXPECTED_PROXIES_COLUMNS
+            .iter()
+            .map(|(name, column_type, nullable)| {
+                (name.to_string(), column_type.to_string(), *nullable)
+            })
+            .collect();
+        actual_columns[8].1 = "datetime(0)".to_string();
+        assert!(
+            !is_expected_proxies_schema(&actual_columns, &primary_key_columns),
+            "schema with a lower datetime precision should be rejected"
         );
     }
 }
