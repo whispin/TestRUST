@@ -416,7 +416,7 @@ async fn ensure_proxies_table_schema(pool: &MySqlPool) -> Result<()> {
     println!("🧱 Ensuring proxies table schema...");
 
     let mut conn = pool.acquire().await?;
-    let table_count: u64 = sqlx::query_scalar(
+    let table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.tables
          WHERE table_schema = DATABASE() AND table_name = 'proxies'",
     )
@@ -486,7 +486,7 @@ async fn test_database_connection(pool: &MySqlPool) -> Result<()> {
     println!("✅ Table 'proxies' exists");
 
     // Get row count
-    let count: u64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies")
         .fetch_one(&mut *conn)
         .await?;
     println!("📊 Current proxy count in database: {}", count);
