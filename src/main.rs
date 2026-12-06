@@ -362,7 +362,7 @@ async fn create_mysql_pool() -> Result<MySqlPool> {
 
     let options = database_url
         .parse::<MySqlConnectOptions>()?
-        .ssl_mode(MySqlSslMode::VerifyIdentity);
+        .ssl_mode(MySqlSslMode::Required);
     let pool = MySqlPoolOptions::new()
         .connect_with(options)
         .await
